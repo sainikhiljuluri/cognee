@@ -93,6 +93,47 @@ def _supports_native_schema(model_name: str) -> bool:
         return False
 
 
+def _openai_compatible_response_format(response_model: type[BaseModel]) -> Any:
+    """Build a strict ``response_format`` payload the provider will accept.
+
+    Pydantic emits ``oneOf`` plus a sibling ``discriminator`` key for
+    discriminated unions (e.g. ``SessionTurnAnalysis.candidate_context_updates``);
+    OpenAI's strict structured outputs reject both — only ``anyOf`` is allowed —
+    which used to cost one failed request per call before the json fallback
+    kicked in. Convert the model to litellm's strict json_schema payload up
+    front and rewrite those constructs recursively (``$defs`` included). The
+    rewrite does not change what the LLM can produce: every ``oneOf`` here comes
+    from a discriminated union whose variants are distinguished by a required
+    literal tag, so ``anyOf`` matches exactly the same set of objects, and
+    Pydantic still applies the discriminator when validating the response.
+    On any conversion error, fall back to passing the model class unchanged —
+    the BadRequestError json fallback still covers whatever the provider
+    rejects.
+    """
+    try:
+        from litellm.utils import type_to_response_format_param
+
+        payload = type_to_response_format_param(response_model)
+        if not isinstance(payload, dict):
+            return response_model
+
+        def _sanitize(node: Any) -> None:
+            if isinstance(node, dict):
+                if "oneOf" in node and "anyOf" not in node:
+                    node["anyOf"] = node.pop("oneOf")
+                node.pop("discriminator", None)
+                for value in node.values():
+                    _sanitize(value)
+            elif isinstance(node, list):
+                for item in node:
+                    _sanitize(item)
+
+        _sanitize(payload)
+        return payload
+    except Exception:
+        return response_model
+
+
 def _enrich_llm_span(model: str, name: str) -> None:
     """Set LLM attributes on the current OTEL span, if tracing is enabled.
 
@@ -207,7 +248,7 @@ class NativeLiteLLMAdapter:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": text_input},
                 ],
-                response_format=response_model,
+                response_format=_openai_compatible_response_format(response_model),
                 api_key=api_key,
                 api_base=endpoint,
                 api_version=api_version,

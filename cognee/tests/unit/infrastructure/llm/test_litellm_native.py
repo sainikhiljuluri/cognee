@@ -327,8 +327,8 @@ async def test_budget_exhausted_error_raises_payment_required_without_retry():
 
 
 @pytest.mark.asyncio
-async def test_schema_native_passes_response_model_as_response_format():
-    """Schema-capable models get the Pydantic class straight through as response_format."""
+async def test_schema_native_passes_strict_schema_as_response_format():
+    """Schema-capable models get a strict json_schema payload as response_format."""
     from cognee.infrastructure.llm.structured_output_framework.litellm_native.native_adapter import (
         NativeLiteLLMAdapter,
     )
@@ -349,8 +349,46 @@ async def test_schema_native_passes_response_model_as_response_format():
             response_model=PersonModel,
         )
 
-    kwargs = mock_acompletion.call_args.kwargs
-    assert kwargs["response_format"] is PersonModel
+    response_format = mock_acompletion.call_args.kwargs["response_format"]
+    assert response_format["type"] == "json_schema"
+    assert response_format["json_schema"]["name"] == "PersonModel"
+    assert response_format["json_schema"]["strict"] is True
+
+
+def test_response_format_rewrites_discriminated_unions_for_strict_mode():
+    """oneOf/discriminator (Pydantic discriminated unions) must not reach OpenAI.
+
+    OpenAI's strict structured outputs reject both keywords, which used to cost
+    one failed request per call before the json fallback kicked in.
+    """
+    from typing import Annotated, Literal, Union
+
+    from pydantic import Field
+
+    from cognee.infrastructure.llm.structured_output_framework.litellm_native.native_adapter import (
+        _openai_compatible_response_format,
+    )
+
+    class CatVariant(BaseModel):
+        kind: Literal["cat"]
+        lives: int
+
+    class DogVariant(BaseModel):
+        kind: Literal["dog"]
+        good: bool
+
+    class Zoo(BaseModel):
+        animals: list[Annotated[Union[CatVariant, DogVariant], Field(discriminator="kind")]]
+
+    payload = _openai_compatible_response_format(Zoo)
+    assert isinstance(payload, dict)
+    serialized = json.dumps(payload)
+    assert '"oneOf"' not in serialized
+    assert '"discriminator"' not in serialized
+    assert '"anyOf"' in serialized
+    # The rewrite is schema-only: Pydantic validation still discriminates.
+    zoo = Zoo.model_validate({"animals": [{"kind": "dog", "good": True}]})
+    assert isinstance(zoo.animals[0], DogVariant)
 
 
 @pytest.mark.asyncio
